@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>Gothic City Walker - Level Movement</title>
+    <style>
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+        canvas { display: block; width: 100%; height: 100%; }
+        #instructions {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: white; font-family: sans-serif; text-align: center; pointer-events: none;
+            text-shadow: 0 0 5px black;
+        }
+    </style>
+</head>
+<body>
+    <div id="instructions">
+        <h1>CLICK TO START</h1>
+        <p>WASD: Walk (Flat) | Space/Shift: Fly Up/Down | Mouse: Look (Inverted)</p>
+    </div>
+    <canvas id="glslCanvas"></canvas>
+
+    <script type="text/javascript" src="https://rawgit.com/patriciogonzalezvivo/glslCanvas/master/dist/GlslCanvas.js"></script>
+
+    <script>
+        const canvas = document.getElementById('glslCanvas');
+        const sandbox = new GlslCanvas(canvas);
+        const instr = document.getElementById('instructions');
+
+        const fragShader = `
+#ifdef GL_ES
+precision highp float;
+#endif
+
+uniform vec2 u_resolution;
+uniform float u_time;
+uniform vec3 u_camPos;
+uniform vec2 u_camRot;
+
+#define R u_resolution
+#define T u_time
+
+mat2 rot(float a) {
+    float s = sin(a), c = cos(a);
+    return mat2(c, -s, s, c);
+}
+
+float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+               mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+
+float ocean(vec3 p) {
+    float h = 0.0;
+    vec2 uv = p.xz * 0.4;
+    float amp = 1.0;
+    for (int i = 0; i < 3; i++) {
+        h += noise(uv + T * 0.5) * amp;
+        uv *= 2.0;
+        amp *= 0.5;
+        uv *= rot(1.0);
+    }
+    return p.y + 2.5 + h * 1.5;
+}
+
+float map(vec3 p) {
+    float dWater = ocean(p);
+    vec3 q = p;
+    float spacing = 8.0;
+    vec2 id = floor(q.xz / spacing);
+    q.xz = mod(q.xz, spacing) - spacing * 0.5;
+    float h = 5.0 + hash(id) * 15.0; 
+    float w = 0.8 + hash(id + 1.0) * 0.5;
+    float dBuilding = length(max(abs(q)-vec3(w, h, w), 0.0));
+    
+    vec3 b = q;
+    b.xz = abs(b.xz);
+    b.xz *= rot(0.785);
+    b.xz -= 0.3;
+    float ridges = length(max(abs(b.xz) - 0.2, 0.0).x);
+    
+    dBuilding = max(dBuilding, -b.y + h);
+    dBuilding = min(dBuilding, length(vec2(q.x, q.z)) - w * 0.5);
+    dBuilding = mix(dBuilding, ridges, 0.5);
+    dBuilding += sin(q.y * 2.0) * 0.1;
+    
+    return min(dWater, dBuilding);
+}
+
+vec3 getNormal(vec3 p) {
+    vec2 e = vec2(0.001, 0.0);
+    return normalize(vec3(
+        map(p + e.xyy) - map(p - e.xyy),
+        map(p + e.yxy) - map(p - e.yxy),
+        map(p + e.yyx) - map(p - e.yyx)
+    ));
+}
+
+void main() {
+    vec2 uv = (gl_FragCoord.xy * 2.0 - R) / R.y;
+
+    vec3 ro = u_camPos; 
+    vec3 rd = normalize(vec3(uv, 1.5));
+
+    // カメラ回転の適用
+    rd.yz *= rot(-u_camRot.y); // Pitch
+    rd.xz *= rot(-u_camRot.x); // Yaw
+    
+    float t_dist = 0.0;
+    float d = 0.0;
+    for(int i = 0; i < 80; i++) {
+        vec3 p = ro + rd * t_dist;
+        d = map(p);
+        if(d < 0.001 || t_dist > 100.0) break;
+        t_dist += d * 0.6;
+    }
+    
+    vec3 col = vec3(0.0);
+    if(t_dist < 100.0) {
+        vec3 p = ro + rd * t_dist;
+        vec3 n = getNormal(p);
+        vec3 lightPos = vec3(10.0, 20.0, ro.z + 10.0);
+        vec3 l = normalize(lightPos - p);
+        float diff = max(dot(n, l), 0.0);
+        vec3 ref = reflect(-l, n);
+        float spec = pow(max(dot(ref, normalize(-rd)), 0.0), 32.0);
+        
+        if(p.y < -1.0) {
+            col = vec3(0.01, 0.05, 0.1); 
+            col += spec * 2.0;
+            col += vec3(0.0, 0.8, 1.0) * noise(p.xz*2.0) * 0.2;
+        } else {
+            col = vec3(0.05, 0.05, 0.07);
+            col += diff * vec3(0.2);
+            float windows = step(0.98, sin(p.y * 10.0) * sin(p.x * 20.0) * sin(p.z * 20.0));
+            windows *= step(0.5, fract(sin(floor(p.y)*10.0 + T*5.0)));
+            col += vec3(1.0, 0.8, 0.4) * windows * 2.0; 
+        }
+    }
+    
+    float lightning = smoothstep(0.9, 1.0, sin(T*10.0 + sin(T*23.0))) * 0.3;
+    vec3 skyCol = vec3(0.05, 0.08, 0.15) + vec3(0.2, 0.3, 0.5) * lightning;
+    col = mix(col, skyCol, 1.0 - exp(-t_dist * 0.03));
+    col *= 1.0 - length(uv * 0.5);
+    col = pow(col, vec3(0.4545));
+    col.b *= 1.1;
+
+    gl_FragColor = vec4(col, 1.0);
+}
+        `;
+
+        sandbox.load(fragShader);
+        
+        let camPos = { x: 0, y: 2.0, z: 0 };
+        let camRot = { x: 0, y: 0 };
+        const keys = {};
+
+        canvas.onclick = () => canvas.requestPointerLock();
+        document.addEventListener('pointerlockchange', () => {
+            if(document.pointerLockElement === canvas) {
+                instr.style.display = 'none';
+            } else {
+                instr.style.display = 'block';
+            }
+        });
+
+        window.addEventListener('keydown', e => keys[e.code] = true);
+        window.addEventListener('keyup', e => keys[e.code] = false);
+
+        window.addEventListener('mousemove', e => {
+            if (document.pointerLockElement === canvas) {
+                camRot.x += e.movementX * 0.003; 
+                // ★修正点：マウス操作を反転（-=）に戻しました
+                camRot.y -= e.movementY * 0.003; 
+                
+                camRot.y = Math.max(-1.5, Math.min(1.5, camRot.y));
+            }
+        });
+
+        function loop() {
+            const speed = 0.15;
+
+            if (document.pointerLockElement === canvas) {
+                const yaw = camRot.x;
+                
+                // ★修正点：高さ(Pitch)の影響を受けない水平ベクトル
+                const fwdX = Math.sin(yaw);
+                const fwdZ = -Math.cos(yaw);
+                
+                const rightX = Math.cos(yaw);
+                const rightZ = Math.sin(yaw);
+
+                // WASDは水平移動のみ
+                if (keys['KeyW']) {
+                    camPos.x += fwdX * speed;
+                    camPos.z += fwdZ * speed;
+                }
+                if (keys['KeyS']) {
+                    camPos.x -= fwdX * speed;
+                    camPos.z -= fwdZ * speed;
+                }
+                if (keys['KeyA']) {
+                    camPos.x -= rightX * speed;
+                    camPos.z -= rightZ * speed;
+                }
+                if (keys['KeyD']) {
+                    camPos.x += rightX * speed;
+                    camPos.z += rightZ * speed;
+                }
+                
+                // 高度変更はここだけ
+                if (keys['Space']) camPos.y += speed;
+                if (keys['ShiftLeft']) camPos.y -= speed;
+            }
+
+            sandbox.setUniform('u_camPos', camPos.x, camPos.y, camPos.z);
+            sandbox.setUniform('u_camRot', camRot.x, camRot.y);
+
+            requestAnimationFrame(loop);
+        }
+
+        loop();
+
+    </script>
+</body>
+</html>
